@@ -5,8 +5,12 @@ ESP32-S3 语音终端 - 电脑端网关（第 1 阶段：文本直通 + Ollama �
 启动：
     uvicorn gateway:app --host 0.0.0.0 --port 8890
 
+访问控制（v1.6.0）：
+    回环地址免令牌；其它来源的 HTTP 请求要带 X-GW-Token 或 ?token=，
+    设备连 /ws 也要带 ?token=。令牌在 ~/.config/esp32-voice/gw_token。
+
 接口：
-    WS   /ws                    设备连接
+    WS   /ws                    设备连接（需令牌）
     POST /say {"text": "..."}   把文本推到所有已连接设备
     POST /ask {"text": "..."}   走 Ollama 流式生成，逐段推到设备
     GET  /health                健康检查与已连接设备数
@@ -18,20 +22,23 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import hmac
 import json
 import logging
 import os
+import secrets
 import socket
 import subprocess
 import tempfile
 import time
 import wave
+from pathlib import Path
 from typing import Any
 
 import httpx
 import numpy as np
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from faster_whisper import WhisperModel
 from pydantic import BaseModel
 
@@ -161,6 +168,59 @@ app = FastAPI(title="ESP32-S3 Voice Gateway")
 clients: set[WebSocket] = set()
 device_info: dict[str, Any] = {}
 
+# ---------------- 访问控制 ----------------
+# 网关必须监听 0.0.0.0，设备才能在局域网里连上 WS；但 HTTP 侧不能裸奔：
+#   /api/wifi     能改设备 WiFi
+#   /api/logs     能读运行日志
+#   /api/history  能读对话历史
+#   /ask、/api/text 会直接消耗本机 Ollama
+# 规则：回环地址（127.0.0.1 / ::1）免令牌，其它来源必须带令牌。
+# 令牌来源：环境变量 VOICE_GW_TOKEN，其次 ~/.config/esp32-voice/gw_token（首次自动生成，权限 0600）。
+TOKEN_FILE = Path.home() / ".config" / "esp32-voice" / "gw_token"
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+def _load_token() -> str:
+    env = os.environ.get("VOICE_GW_TOKEN", "").strip()
+    if env:
+        return env
+    try:
+        if TOKEN_FILE.exists():
+            existing = TOKEN_FILE.read_text(encoding="utf-8").strip()
+            if existing:
+                return existing
+        TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        created = secrets.token_urlsafe(24)
+        TOKEN_FILE.write_text(created + "\n", encoding="utf-8")
+        TOKEN_FILE.chmod(0o600)
+        return created
+    except OSError as exc:
+        log.warning("网关令牌读写失败：%s", exc)
+        return ""
+
+
+GW_TOKEN = _load_token()
+
+
+def _is_local(host: str | None) -> bool:
+    return (host or "") in LOOPBACK
+
+
+def _token_matches(supplied: str | None) -> bool:
+    return bool(GW_TOKEN) and hmac.compare_digest(supplied or "", GW_TOKEN)
+
+
+@app.middleware("http")
+async def _auth_guard(request, call_next):
+    """非本机来源必须带 X-GW-Token 或 ?token=，否则 401。"""
+    host = request.client.host if request.client else None
+    if _is_local(host) or _token_matches(
+            request.headers.get("x-gw-token") or request.query_params.get("token")):
+        return await call_next(request)
+    log.warning("拒绝非本机请求 %s %s（来源 %s）", request.method, request.url.path, host or "?")
+    return JSONResponse(
+        {"detail": "unauthorized：来自其它设备的访问需要 X-GW-Token"}, status_code=401)
+
 
 class SayReq(BaseModel):
     text: str
@@ -262,7 +322,8 @@ async def api_status() -> dict[str, Any]:
         "speech_rate": SPEECH_RATE,
         "voice": VOICE,
         "usb": serial_link.status(),
-        "server_url": f"ws://{_lan_ip()}:8890/ws" if _lan_ip() else "",
+        "server_url": _device_ws_url(),
+        "token_required": bool(GW_TOKEN),
         "uptime": round(time.time() - START_TS, 1),
     }
 
@@ -398,7 +459,7 @@ async def request_device(payload: dict[str, Any], expect: str, timeout: float) -
 
 @app.get("/api/wifi/scan")
 async def api_wifi_scan() -> dict[str, Any]:
-    msg = await request_device({"type": "wifi.scan"}, "wifi.list", timeout=15.0)
+    msg = await request_device({"type": "wifi.scan"}, "wifi.list", timeout=30.0)
     return {"ok": bool(msg.get("ok")), "networks": msg.get("networks", []),
             "current": msg.get("current"), "device_ip": msg.get("ip"),
             # 把设备侧的错误码原样透出，没接 UART 时这是唯一的诊断线索
@@ -439,13 +500,25 @@ def _lan_ip() -> str:
         s.close()
 
 
+def _device_ws_url() -> str:
+    """下发给设备的 WS 地址，带上访问令牌。
+
+    设备在局域网里连 WS 也必须过鉴权，否则任何人伪造一个客户端就能用 /ask 消耗本机模型。
+    把令牌直接编进 URL，设备端不需要改协议，用现有 wifi.set / server.set 就能落地。
+    """
+    ip = _lan_ip()
+    if not ip:
+        return ""
+    url = f"ws://{ip}:8890/ws"
+    return f"{url}?token={GW_TOKEN}" if GW_TOKEN else url
+
+
 @app.post("/api/wifi")
 async def api_wifi(req: WifiReq) -> dict[str, Any]:
     ssid = req.ssid.strip()
     if not ssid:
         raise HTTPException(400, "SSID 不能为空")
-    lan = _lan_ip()
-    server_url = f"ws://{lan}:8890/ws" if lan else ""
+    server_url = _device_ws_url()
     payload = {"type": "wifi.set", "ssid": ssid, "password": req.password}
     if server_url:
         payload["server"] = server_url
@@ -469,7 +542,7 @@ async def api_server(req: ServerReq) -> dict[str, Any]:
     用途：Mac 换网后局域网 IP 变了，或者网关换了端口，用这个把新地址推给设备，
     设备写进 NVS 并立刻用新地址重连 WS。不用重新配网，WiFi 也不会断。
     """
-    url = req.url.strip() or (f"ws://{_lan_ip()}:8890/ws" if _lan_ip() else "")
+    url = req.url.strip() or _device_ws_url()
     if not url:
         raise HTTPException(400, "无法确定网关地址，请显式传入 url")
     sent = await broadcast({"type": "server.set", "url": url})
@@ -753,10 +826,15 @@ def handle_upstream(msg: dict[str, Any]) -> None:
 
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket) -> None:
+    peer = ws.client.host if ws.client else ""
+    if not _is_local(peer) and not _token_matches(ws.query_params.get("token")):
+        log.warning("拒绝设备连接 %s：令牌缺失或不匹配。"
+                    "请在控制台「网关地址」重新下发，或走 /api/wifi 重新配网以带上令牌。", peer)
+        await ws.close(code=1008, reason="unauthorized")
+        return
     await ws.accept()
     clients.add(ws)
-    peer = ws.client.host if ws.client else "?"
-    log.info("设备连接 %s，在线 %d", peer, len(clients))
+    log.info("设备连接 %s，在线 %d", peer or "?", len(clients))
     await ws.send_json({"type": "state", "value": "idle"})
     await ws.send_json({"type": "say", "text": "网关已连接，按键说话", "final": True})
 
