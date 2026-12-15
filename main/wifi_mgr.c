@@ -17,6 +17,7 @@
 static const char *TAG = "WIFI";
 
 #define BIT_CONNECTED BIT0
+#define BIT_SCAN_DONE BIT1
 #define NVS_NS        "wifi_cfg"
 
 static EventGroupHandle_t s_events;
@@ -146,6 +147,11 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         if (!s_scanning && has_ssid) {
             esp_wifi_connect();
         }
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        /* 扫描完成由驱动回调，wifi_mgr_scan 在事件组上等这一位。
+         * 用事件而不是 esp_wifi_scan_start(..., true)：block 模式在扫描被中断时会
+         * 永不返回，现场表现就是 /api/wifi/scan 一直 30 秒超时。 */
+        xEventGroupSetBits(s_events, BIT_SCAN_DONE);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *evt = (ip_event_got_ip_t *)data;
         snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&evt->ip_info.ip));
@@ -289,7 +295,9 @@ esp_err_t wifi_mgr_scan(void **out, uint16_t *count)
      * 优化点：只等 200ms（不是之前的 500ms），扫完立刻 connect，把断线窗口压到 4~5 秒。 */
     s_scanning = true;
     esp_wifi_disconnect();
-    vTaskDelay(pdMS_TO_TICKS(200));
+    /* 1500ms 而不是 200ms：板子记着一个不存在的 SSID 时会一直停在 connecting，
+     * 状态机需要时间落到 idle，否则 esp_wifi_scan_start 每次都报 ESP_ERR_WIFI_STATE */
+    vTaskDelay(pdMS_TO_TICKS(1500));
 
     wifi_scan_config_t sc = { 0 };
     sc.show_hidden = false;
@@ -300,15 +308,32 @@ esp_err_t wifi_mgr_scan(void **out, uint16_t *count)
 
     esp_err_t ret = ESP_FAIL;
     for (int attempt = 0; attempt < 3; attempt++) {
-        ret = esp_wifi_scan_start(&sc, true); /* 阻塞扫描 */
-        if (ret == ESP_OK) {
+        xEventGroupClearBits(s_events, BIT_SCAN_DONE);
+        ret = esp_wifi_scan_start(&sc, false); /* 非阻塞，进度靠下面轮询 ap_num 判断 */
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "扫描第 %d 次被拒: %s", attempt + 1, esp_err_to_name(ret));
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            continue;
+        }
+        /* 不用事件组等 SCAN_DONE：这个事件在此状态下不投递，
+         * 且 xEventGroupWaitBits 的 12 秒超时实测也不返回（38 秒无任何输出）。
+         * 改为轮询 ap_num：扫描进行中返回旧值 0，扫完返回真实数量。 */
+        uint16_t ready = 0;
+        for (int i = 0; i < 60; i++) {
+            vTaskDelay(pdMS_TO_TICKS(200));
+            if (esp_wifi_scan_get_ap_num(&ready) == ESP_OK && ready > 0) {
+                break;
+            }
+        }
+        ESP_LOGI(TAG, "第 %d 次扫描得到 %u 个 AP", attempt + 1, (unsigned)ready);
+        if (ready > 0) {
+            ret = ESP_OK;
             break;
         }
-        ESP_LOGW(TAG, "扫描第 %d 次被拒: %s", attempt + 1, esp_err_to_name(ret));
-        vTaskDelay(pdMS_TO_TICKS(700));
+        ret = ESP_ERR_TIMEOUT;
     }
     if (ret != ESP_OK) {
-        ESP_LOGW(TAG, "扫描启动失败: %s", esp_err_to_name(ret));
+        ESP_LOGW(TAG, "扫描失败: %s", esp_err_to_name(ret));
         scan_done(0, NULL, ret, out, count);
         return ret;
     }
