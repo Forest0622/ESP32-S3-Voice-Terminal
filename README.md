@@ -130,6 +130,28 @@ python3.12 -m venv .venv          # ctranslate2 暂未提供 Python 3.14 wheel
 
 *注：WiFi 凭据优先读取设备 NVS，缺失时回退至 `menuconfig` 编译期默认值，换网无需重新烧录；切网期间 WebSocket 会短暂断开，重连后控制台 2 秒内自动刷新新 IP。*
 
+## 访问控制（v1.6.0 新增）
+
+网关必须监听 `0.0.0.0`，设备才能在局域网里连上 WS。但这意味着同网段的任何机器都能访问它——`/api/wifi` 能改设备 WiFi，`/api/logs`、`/api/history` 能读日志与对话，`/ask`、`/api/text` 会直接消耗本机 Ollama。
+
+规则：
+
+| 来源 | 要求 |
+|---|---|
+| 回环地址 `127.0.0.1` / `::1` | 免令牌，控制台照旧用 `http://127.0.0.1:8890/` |
+| 其它地址访问 HTTP 接口 | 必须带 `X-GW-Token: <令牌>` 或 `?token=<令牌>`，否则 `401` |
+| 其它地址连 `WS /ws` | URL 必须带 `?token=<令牌>`，否则握手直接 `403` |
+
+令牌首次启动自动生成，写在 `~/.config/esp32-voice/gw_token`（权限 `0600`，32 字符）。也可用环境变量 `VOICE_GW_TOKEN` 覆盖。
+
+```bash
+# 从别的机器访问（不推荐日常用，仅排障）
+TOKEN=$(cat ~/.config/esp32-voice/gw_token)
+curl -H "X-GW-Token: $TOKEN" http://<mac-ip>:8890/api/status
+```
+
+设备侧不用改协议：网关下发 `wifi.set` / `server.set` 时会把令牌拼进 WS 地址（`/api/status` 里的 `server_url` 就是完整地址）。**升级到 v1.6.0 后，如果设备 NVS 里存的还是不带令牌的旧地址，它会连不上**，表现是网关日志报 `拒绝设备连接 … 令牌缺失或不匹配`。处置：在本机控制台点一次「切换 WiFi」（会连带下发带令牌的地址），或调 `POST /api/server` 重新下发。
+
 ## 语音与双链路设计
 
 ### 录音上行链路
@@ -232,6 +254,23 @@ ESP32 为单射频单天线，2.4GHz 共 13 个信道，切换信道扫描期间
 | 先 `disconnect` + 200ms 再扫描 | 断开 4~5 秒 | 7~10 个 AP，结果有效 | 4.3~4.8 秒 |
 
 结论：connected 状态下 `esp_wifi_scan_start` 返回 `ESP_OK` 但结果为空（射频被占用未发送 probe request）。ESP-IDF 文档的 "scan while connected" 仅表示不断连，不保证扫描有效。若扫描按钮不可用，可直接手填 SSID 与密码。
+
+</details>
+
+<details>
+<summary><strong>扫描恒 30 秒超时（v1.6.0 修好）</strong></summary>
+
+1.5.1 那套在 1.5.5 上失效了：`/api/wifi/scan` 稳定 30 秒超时，串口只打出「收到 wifi.scan，开始扫描」就再无输出。两层原因：
+
+1. **阻塞模式永不返回**：`esp_wifi_scan_start(&sc, true)` 在扫描被中断时不会返回，调用线程直接卡死。已连接态、出厂零配置态都复现。
+2. **`SCAN_DONE` 事件不投递**：改成非阻塞 `esp_wifi_scan_start(&sc, false)` 后立即返回 `ESP_OK`，但 `WIFI_EVENT_SCAN_DONE` 事件根本不来；更反常的是 `xEventGroupWaitBits` 自带的 12 秒超时也不触发——实测 38 秒无任何输出。
+
+最终做法：非阻塞启动 + **200ms 轮询 `esp_wifi_scan_get_ap_num`**，最多 60 次（12 秒），拿到大于 0 的数量就取记录。完全绕开事件组。
+
+| 路径 | 结果 |
+|---|---|
+| 串口直发 `wifi.scan` | 1.7 秒返回 8 个 AP |
+| HTTP `/api/wifi/scan` | 1.89 秒返回 7 个 AP |
 
 </details>
 
